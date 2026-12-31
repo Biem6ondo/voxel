@@ -1,0 +1,1693 @@
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local ScriptContext = game:GetService("ScriptContext")
+local StarterGui = game:GetService("StarterGui")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local VERSION_FILE = ".ddlc/ver.json"
+local API_URL = "https://api.github.com/repos/Biem6ondo/voxel/releases/latest"
+local dir1 = ".ddlc"
+local dir2 = ".ddlc/game"
+local cacheDir = ".ddlc/.cached"
+local path = "ddlclite.dat"
+local CHUNK_SIZE = 2 * 1024 * 1024
+local WORKERS = 6
+local MAX_RETRIES = 3
+local MAX_REDIRECTS = 5
+
+local SCRIPT_PATH = ".ddlc/game/script.lua"
+local GAME_VERSION = "1.0"
+local MONITOR_RUNTIME_ERRORS = true
+local ONLY_SCRIPT_ERRORS = true
+local IGNORE_DUPLICATE_OPEN = true
+
+local COLORS = {
+	Background     = Color3.fromRGB(208, 208, 208),
+	ScrollTrack    = Color3.fromRGB(176, 176, 176),
+	ScrollThumb    = Color3.fromRGB(128, 128, 128),
+	DarkText       = Color3.fromRGB(65, 65, 65),
+	BlueText       = Color3.fromRGB(70, 103, 137),
+	BlueHover      = Color3.fromRGB(45, 72, 100),
+	BrightRedHex   = "#DF0808",
+	TraceRedHex    = "#B41E1E",
+	BlueHex        = "#466789",
+	DarkHex        = "#414141",
+}
+
+local GUI_NAME = "RenPyTracebackGUI"
+local currentGui = nil
+local errorConnection = nil
+local isMonitoring = true
+local runGameScript
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, res = pcall(gethui)
+		if ok and res then
+			return res
+		end
+	end
+	local okCore = pcall(function()
+		return CoreGui.Name
+	end)
+	if okCore then
+		return CoreGui
+	end
+	local lp = Players.LocalPlayer or Players.PlayerAdded:Wait()
+	return lp:WaitForChild("PlayerGui")
+end
+
+local function escapeRichText(str)
+	str = tostring(str or "")
+	str = str:gsub("&", "&amp;")
+	str = str:gsub("<", "&lt;")
+	str = str:gsub(">", "&gt;")
+	str = str:gsub('"', "&quot;")
+	str = str:gsub("'", "&apos;")
+	return str
+end
+
+local function safeSetClipboard(text)
+	if typeof(setclipboard) == "function" then
+		local ok = pcall(setclipboard, text)
+		return ok
+	elseif typeof(toclipboard) == "function" then
+		local ok = pcall(toclipboard, text)
+		return ok
+	end
+	return false
+end
+
+local function readSourceLine(filePath, lineNum)
+	if not lineNum or typeof(readfile) ~= "function" then
+		return nil
+	end
+	local ok, content = pcall(readfile, filePath)
+	if not ok or type(content) ~= "string" then
+		return nil
+	end
+	local idx = 0
+	for line in (content .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+		idx += 1
+		if idx == lineNum then
+			return line
+		end
+	end
+	return nil
+end
+
+local function parseErrorInfo(rawErr)
+	local errStr = tostring(rawErr or "Unknown error")
+	local file, lineStr, msg = errStr:match("^([^:\r\n]+):(%d+):%s*(.+)$")
+	if not file then
+		file, lineStr, msg = errStr:match('^%[string "([^"]+)"%]:(%d+):%s*(.+)$')
+	end
+	if file and lineStr then
+		return {
+			file = file,
+			line = tonumber(lineStr),
+			message = msg or errStr,
+			raw = errStr,
+		}
+	end
+	return {
+		file = SCRIPT_PATH,
+		line = nil,
+		message = errStr,
+		raw = errStr,
+	}
+end
+
+local function getPlatformText()
+	local ok, plat = pcall(function()
+		return UserInputService:GetPlatform().Name
+	end)
+	return ok and plat or "Unknown"
+end
+
+local function getEngineVersion()
+	local ok, ver = pcall(function()
+		return version()
+	end)
+	return ok and ver or "Luau"
+end
+
+local function buildPlainText(errInfo, rawTraceback, sourceLine)
+	local lines = {
+		"An exception has occurred.",
+		"",
+		"While running game code:",
+		string.format('  File "%s", line %s', errInfo.file, tostring(errInfo.line or "?")),
+	}
+	if sourceLine then
+		table.insert(lines, "    " .. sourceLine)
+	end
+	table.insert(lines, errInfo.message)
+	table.insert(lines, "")
+	table.insert(lines, "Full traceback:")
+	table.insert(lines, tostring(rawTraceback or errInfo.raw))
+	return table.concat(lines, "\n")
+end
+
+local function destroyTracebackGui()
+	if currentGui then
+		pcall(function()
+			currentGui:Destroy()
+		end)
+		currentGui = nil
+	end
+	local parent = getGuiParent()
+	local old = parent:FindFirstChild(GUI_NAME)
+	if old then
+		pcall(function()
+			old:Destroy()
+		end)
+	end
+end
+
+local function showTraceback(rawErr, rawTraceback)
+	if not isMonitoring then return end
+	if IGNORE_DUPLICATE_OPEN and currentGui and currentGui.Parent then
+		return
+	end
+
+	destroyTracebackGui()
+
+	local errInfo = parseErrorInfo(rawErr)
+	local sourceLine = nil
+	if errInfo.line then
+		sourceLine = readSourceLine(errInfo.file, errInfo.line)
+		if not sourceLine and errInfo.file ~= SCRIPT_PATH then
+			sourceLine = readSourceLine(SCRIPT_PATH, errInfo.line)
+		end
+	end
+	if not rawTraceback or rawTraceback == "" then
+		rawTraceback = errInfo.raw
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = GUI_NAME
+	screenGui.IgnoreGuiInset = true
+	screenGui.ResetOnSpawn = false
+	screenGui.DisplayOrder = 999999
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local bg = Instance.new("Frame")
+	bg.Name = "Background"
+	bg.Size = UDim2.new(1, 0, 1, 0)
+	bg.BackgroundColor3 = COLORS.Background
+	bg.BorderSizePixel = 0
+	bg.Parent = screenGui
+
+	local title = Instance.new("TextLabel")
+	title.Name = "Title"
+	title.BackgroundTransparency = 1
+	title.Position = UDim2.new(0, 14, 0, 10)
+	title.Size = UDim2.new(0.72, 0, 0, 48)
+	title.Font = Enum.Font.SourceSans
+	title.Text = "An exception has occurred."
+	title.TextColor3 = COLORS.DarkText
+	title.TextSize = 44
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextYAlignment = Enum.TextYAlignment.Center
+	title.Parent = bg
+
+	local versionInfo = Instance.new("TextLabel")
+	versionInfo.Name = "VersionInfo"
+	versionInfo.BackgroundTransparency = 1
+	versionInfo.AnchorPoint = Vector2.new(1, 0)
+	versionInfo.Position = UDim2.new(1, -12, 0, 8)
+	versionInfo.Size = UDim2.new(0.28, 0, 0, 52)
+	versionInfo.Font = Enum.Font.SourceSans
+	versionInfo.Text = string.format("%s\n%s\n%s", GAME_VERSION, getEngineVersion(), getPlatformText())
+	versionInfo.TextColor3 = COLORS.DarkText
+	versionInfo.TextSize = 14
+	versionInfo.TextXAlignment = Enum.TextXAlignment.Right
+	versionInfo.TextYAlignment = Enum.TextYAlignment.Top
+	versionInfo.Parent = bg
+
+	local scrollTrack = Instance.new("Frame")
+	scrollTrack.Name = "ScrollTrack"
+	scrollTrack.AnchorPoint = Vector2.new(1, 0)
+	scrollTrack.Position = UDim2.new(1, -8, 0, 68)
+	scrollTrack.Size = UDim2.new(0, 10, 1, -114)
+	scrollTrack.BackgroundColor3 = COLORS.ScrollTrack
+	scrollTrack.BorderSizePixel = 0
+	scrollTrack.ZIndex = 1
+	scrollTrack.Parent = bg
+
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Name = "TracebackScroll"
+	scroll.Position = UDim2.new(0, 14, 0, 68)
+	scroll.Size = UDim2.new(1, -22, 1, -114)
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 10
+	scroll.ScrollBarImageColor3 = COLORS.ScrollThumb
+	scroll.ScrollBarImageTransparency = 0
+	scroll.VerticalScrollBarInset = Enum.ScrollBarInset.None
+	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	scroll.ZIndex = 2
+	scroll.Parent = bg
+
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	listLayout.Padding = UDim.new(0, 2)
+	listLayout.Parent = scroll
+
+	local listPadding = Instance.new("UIPadding")
+	listPadding.PaddingRight = UDim.new(0, 16)
+	listPadding.PaddingBottom = UDim.new(0, 12)
+	listPadding.Parent = scroll
+
+	local order = 0
+	local function addLine(richText, font, textSize, color)
+		order += 1
+		local lbl = Instance.new("TextLabel")
+		lbl.LayoutOrder = order
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, 0, 0, 0)
+		lbl.AutomaticSize = Enum.AutomaticSize.Y
+		lbl.Font = font or Enum.Font.Code
+		lbl.TextSize = textSize or 16
+		lbl.TextColor3 = color or COLORS.DarkText
+		lbl.RichText = true
+		lbl.TextWrapped = true
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextYAlignment = Enum.TextYAlignment.Top
+		lbl.Text = richText
+		lbl.Parent = scroll
+		return lbl
+	end
+
+	addLine("While running game code:", Enum.Font.SourceSans, 22, COLORS.DarkText)
+
+	local lineText = errInfo.line and ("line " .. tostring(errInfo.line)) or "line ?"
+	addLine(
+		string.format('  <font color="%s">File "%s", %s</font>', COLORS.BlueHex, escapeRichText(errInfo.file), lineText),
+		Enum.Font.Code, 16, COLORS.DarkText
+	)
+
+	if sourceLine then
+		local trimmed = sourceLine:gsub("^%s+", "")
+		addLine(
+			string.format('    <font color="%s">%s</font>', COLORS.BrightRedHex, escapeRichText(trimmed)),
+			Enum.Font.Code, 16, COLORS.DarkText
+		)
+	end
+
+	addLine(
+		string.format('  <font color="%s">%s</font>', COLORS.DarkHex, escapeRichText(errInfo.message)),
+		Enum.Font.Code, 16, COLORS.DarkText
+	)
+
+	addLine(" ", Enum.Font.Code, 10, COLORS.DarkText)
+	addLine("Full traceback:", Enum.Font.SourceSans, 22, COLORS.DarkText)
+
+	for tbLine in (tostring(rawTraceback) .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+		if tbLine ~= "" then
+			local tbFile, tbLineNum, tbRest = tbLine:match("^%s*([^:\r\n]+):(%d+)%s*(.*)$")
+			if tbFile and tbLineNum then
+				addLine(
+					string.format(
+						'  <font color="%s">File "%s", line %s</font>',
+						COLORS.BlueHex,
+						escapeRichText(tbFile),
+						tbLineNum
+					),
+					Enum.Font.Code, 15, COLORS.DarkText
+				)
+				if tbRest and tbRest ~= "" then
+					addLine(
+						string.format('    <font color="%s">%s</font>', COLORS.TraceRedHex, escapeRichText(tbRest)),
+						Enum.Font.Code, 15, COLORS.DarkText
+					)
+				end
+			else
+				addLine(
+					string.format('  <font color="%s">%s</font>', COLORS.TraceRedHex, escapeRichText(tbLine)),
+					Enum.Font.Code, 15, COLORS.DarkText
+				)
+			end
+		end
+	end
+
+	local toast = Instance.new("TextLabel")
+	toast.Name = "Toast"
+	toast.AnchorPoint = Vector2.new(1, 1)
+	toast.Position = UDim2.new(1, -16, 1, -46)
+	toast.Size = UDim2.new(0, 320, 0, 24)
+	toast.BackgroundTransparency = 1
+	toast.Font = Enum.Font.SourceSansSemibold
+	toast.TextSize = 16
+	toast.TextColor3 = COLORS.DarkText
+	toast.TextXAlignment = Enum.TextXAlignment.Right
+	toast.Text = ""
+	toast.Parent = bg
+
+	local toastId = 0
+	local function showToast(msg)
+		toastId += 1
+		local thisId = toastId
+		toast.Text = msg
+		task.delay(2.2, function()
+			if toastId == thisId and toast.Parent then
+				toast.Text = ""
+			end
+		end)
+	end
+
+	local bottomBar = Instance.new("Frame")
+	bottomBar.Name = "BottomBar"
+	bottomBar.AnchorPoint = Vector2.new(0, 1)
+	bottomBar.Position = UDim2.new(0, 0, 1, 0)
+	bottomBar.Size = UDim2.new(1, 0, 0, 42)
+	bottomBar.BackgroundTransparency = 1
+	bottomBar.Parent = bg
+
+	local leftButtons = Instance.new("Frame")
+	leftButtons.Name = "LeftButtons"
+	leftButtons.BackgroundTransparency = 1
+	leftButtons.Position = UDim2.new(0, 14, 0, 0)
+	leftButtons.Size = UDim2.new(1, -100, 1, 0)
+	leftButtons.Parent = bottomBar
+
+	local btnLayout = Instance.new("UIListLayout")
+	btnLayout.FillDirection = Enum.FillDirection.Horizontal
+	btnLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+	btnLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	btnLayout.Padding = UDim.new(0, 22)
+	btnLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	btnLayout.Parent = leftButtons
+
+	local btnOrder = 0
+	local function makeActionButton(label, parent, callback, anchorRight)
+		btnOrder += 1
+		local btn = Instance.new("TextButton")
+		btn.Name = label .. "Button"
+		btn.LayoutOrder = btnOrder
+		btn.BackgroundTransparency = 1
+		btn.AutomaticSize = Enum.AutomaticSize.X
+		btn.Size = UDim2.new(0, 0, 1, 0)
+		btn.Font = Enum.Font.SourceSans
+		btn.Text = label
+		btn.TextSize = 23
+		btn.TextColor3 = COLORS.BlueText
+		btn.AutoButtonColor = false
+		if anchorRight then
+			btn.AnchorPoint = Vector2.new(1, 0.5)
+			btn.Position = UDim2.new(1, -14, 0.5, 0)
+		end
+		btn.Parent = parent
+
+		btn.MouseEnter:Connect(function()
+			btn.TextColor3 = COLORS.BlueHover
+		end)
+		btn.MouseLeave:Connect(function()
+			btn.TextColor3 = COLORS.BlueText
+		end)
+		btn.MouseButton1Click:Connect(function()
+			pcall(callback)
+		end)
+		return btn
+	end
+
+	local plainText = buildPlainText(errInfo, rawTraceback, sourceLine)
+
+	makeActionButton("Ignore", leftButtons, function()
+		destroyTracebackGui()
+	end)
+
+	makeActionButton("Reload", leftButtons, function()
+		destroyTracebackGui()
+		task.defer(runGameScript)
+	end)
+
+	makeActionButton("Console", leftButtons, function()
+		local ok = pcall(function()
+			StarterGui:SetCore("DevConsoleVisible", true)
+		end)
+		if not ok then
+			showToast("Could not open Developer Console.")
+		end
+	end)
+
+	makeActionButton("Open", leftButtons, function()
+		if safeSetClipboard(errInfo.file) then
+			showToast("Copied path: " .. errInfo.file)
+		else
+			showToast("File: " .. errInfo.file)
+		end
+	end)
+
+	makeActionButton("Copy BBCode", leftButtons, function()
+		local bb = "[code]\n" .. plainText .. "\n[/code]"
+		if safeSetClipboard(bb) then
+			showToast("Copied BBCode to clipboard!")
+		else
+			showToast("Clipboard not supported by executor.")
+		end
+	end)
+
+	makeActionButton("Copy Markdown", leftButtons, function()
+		local md = "```\n" .. plainText .. "\n```"
+		if safeSetClipboard(md) then
+			showToast("Copied Markdown to clipboard!")
+		else
+			showToast("Clipboard not supported by executor.")
+		end
+	end)
+
+	makeActionButton("Quit", bottomBar, function()
+		isMonitoring = false
+		if errorConnection then
+			errorConnection:Disconnect()
+			errorConnection = nil
+		end
+		destroyTracebackGui()
+	end, true)
+
+	screenGui.Parent = getGuiParent()
+	currentGui = screenGui
+end
+
+local function startRuntimeMonitor()
+	if not MONITOR_RUNTIME_ERRORS then return end
+	if errorConnection then
+		errorConnection:Disconnect()
+		errorConnection = nil
+	end
+
+	pcall(function()
+		errorConnection = ScriptContext.Error:Connect(function(message, stackTrace, _scriptInst)
+			if not isMonitoring then return end
+			local msgStr = tostring(message or "")
+			local traceStr = tostring(stackTrace or "")
+
+			if ONLY_SCRIPT_ERRORS then
+				local matchMsg = string.find(msgStr, SCRIPT_PATH, 1, true)
+				local matchTrace = string.find(traceStr, SCRIPT_PATH, 1, true)
+				if not matchMsg and not matchTrace then
+					return
+				end
+			end
+
+			showTraceback(msgStr, traceStr)
+		end)
+	end)
+end
+
+local function callProtected(fn, ...)
+	local args = table.pack(...)
+	local capturedTrace = ""
+	local results = table.pack(xpcall(function()
+		return fn(table.unpack(args, 1, args.n))
+	end, function(err)
+		capturedTrace = debug.traceback(tostring(err), 2)
+		return err
+	end))
+
+	if not results[1] then
+		showTraceback(tostring(results[2]), capturedTrace)
+		return nil
+	end
+	return table.unpack(results, 2, results.n)
+end
+
+local function injectProtectedEnv(fn)
+	if typeof(getfenv) ~= "function" or typeof(setfenv) ~= "function" then
+		return
+	end
+	pcall(function()
+		local baseEnv = getfenv(fn)
+		local realTask = baseEnv.task or task
+		local wrappedTask = setmetatable({
+			spawn = function(fnOrThread, ...)
+				if type(fnOrThread) == "function" then
+					local target = fnOrThread
+					return realTask.spawn(function(...)
+						return callProtected(target, ...)
+					end, ...)
+				end
+				return realTask.spawn(fnOrThread, ...)
+			end,
+			defer = function(fnOrThread, ...)
+				if type(fnOrThread) == "function" then
+					local target = fnOrThread
+					return realTask.defer(function(...)
+						return callProtected(target, ...)
+					end, ...)
+				end
+				return realTask.defer(fnOrThread, ...)
+			end,
+			delay = function(duration, fnOrThread, ...)
+				if type(fnOrThread) == "function" then
+					local target = fnOrThread
+					return realTask.delay(duration, function(...)
+						return callProtected(target, ...)
+					end, ...)
+				end
+				return realTask.delay(duration, fnOrThread, ...)
+			end,
+		}, { __index = realTask })
+
+		local customEnv = setmetatable({
+			task = wrappedTask,
+		}, {
+			__index = baseEnv,
+			__newindex = baseEnv,
+		})
+
+		setfenv(fn, customEnv)
+	end)
+end
+
+runGameScript = function()
+	local okRead, sourceOrErr = pcall(readfile, SCRIPT_PATH)
+	if not okRead then
+		showTraceback(SCRIPT_PATH .. ":1: Failed to read file: " .. tostring(sourceOrErr), tostring(sourceOrErr))
+		return
+	end
+
+	local okLoad, compiledFn, syntaxErr = pcall(loadstring, sourceOrErr, "@" .. SCRIPT_PATH)
+	if not okLoad then
+		showTraceback(SCRIPT_PATH .. ":1: loadstring failed: " .. tostring(compiledFn), tostring(compiledFn))
+		return
+	end
+	if type(compiledFn) ~= "function" then
+		showTraceback(tostring(syntaxErr), tostring(syntaxErr))
+		return
+	end
+
+	injectProtectedEnv(compiledFn)
+	callProtected(compiledFn)
+end
+
+local function startStep3()
+	startRuntimeMonitor()
+	runGameScript()
+end
+
+local function setupUnzip()
+	local bit = bit32 or bit or require("bit")
+	local yieldWait = (task and task.wait) or wait
+
+	local function u16(s, p)
+		local a, b = s:byte(p, p + 1)
+		if not a then return 0 end
+		return a + (b or 0) * 256
+	end
+
+	local function u32(s, p)
+		local a, b, c, d = s:byte(p, p + 3)
+		if not a then return 0 end
+		return a + (b or 0) * 256 + (c or 0) * 65536 + (d or 0) * 16777216
+	end
+
+	local function revbits(v, n)
+		local r = 0
+		for _ = 1, n do
+			r = r * 2 + bit.band(v, 1)
+			v = bit.rshift(v, 1)
+		end
+		return r
+	end
+
+	local lastYieldTime = os.clock()
+	local function checkYield()
+		if os.clock() - lastYieldTime > 0.015 then
+			yieldWait()
+			lastYieldTime = os.clock()
+		end
+	end
+
+	local function Huffman(lengths)
+		local count = {}
+		for i = 0, 15 do count[i] = 0 end
+		for _, n in ipairs(lengths) do
+			if n > 0 then count[n] = count[n] + 1 end
+		end
+		local nextCode = {}
+		local code = 0
+		for bits = 1, 15 do
+			code = (code + (count[bits - 1] or 0)) * 2
+			nextCode[bits] = code
+		end
+		local tbl = {}
+		local maxBits = 0
+		for sym, len in ipairs(lengths) do
+			if len > 0 then
+				local c = nextCode[len]
+				nextCode[len] = c + 1
+				c = revbits(c, len)
+				tbl[len .. "|" .. c] = sym - 1
+				if len > maxBits then maxBits = len end
+			end
+		end
+		return tbl, maxBits
+	end
+
+	local function Deflate(data)
+		local pos = 1
+		local bitbuf = 0
+		local bitcount = 0
+		local out = {}
+		local outLen = 0
+
+		local function readbits(n)
+			while bitcount < n do
+				local b = data:byte(pos)
+				if not b then error("Invalid DEFLATE stream") end
+				pos = pos + 1
+				bitbuf = bit.bor(bitbuf, bit.lshift(b, bitcount))
+				bitcount = bitcount + 8
+			end
+			local v = bit.band(bitbuf, 2 ^ n - 1)
+			bitbuf = bit.rshift(bitbuf, n)
+			bitcount = bitcount - n
+			return v
+		end
+
+		local function decode(huff, maxBits)
+			local code = 0
+			for n = 1, maxBits do
+				code = code + readbits(1) * 2 ^ (n - 1)
+				local sym = huff[n .. "|" .. code]
+				if sym ~= nil then return sym end
+			end
+			error("Invalid Huffman code")
+		end
+
+		local fixedLit, fixedLitBits, fixedDist, fixedDistBits
+		do
+			local ll = {}
+			for i = 0, 287 do
+				if i <= 143 then ll[#ll + 1] = 8 elseif i <= 255 then ll[#ll + 1] = 9 elseif i <= 279 then ll[#ll + 1] = 7 else ll[#ll + 1] = 8 end
+			end
+			local dd = {}
+			for i = 1, 32 do dd[i] = 5 end
+			fixedLit, fixedLitBits = Huffman(ll)
+			fixedDist, fixedDistBits = Huffman(dd)
+		end
+
+		local function dynamic()
+			local HLIT = readbits(5) + 257
+			local HDIST = readbits(5) + 1
+			local HCLEN = readbits(4) + 4
+			local order = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+			local cl = {}
+			for i = 1, 19 do cl[i] = 0 end
+			for i = 1, HCLEN do cl[order[i] + 1] = readbits(3) end
+			local ch, cb = Huffman(cl)
+			local lengths = {}
+			local total = HLIT + HDIST
+			while #lengths < total do
+				local sym = decode(ch, cb)
+				if sym <= 15 then
+					lengths[#lengths + 1] = sym
+				elseif sym == 16 then
+					local rep = readbits(2) + 3
+					local val = lengths[#lengths]
+					for _ = 1, rep do lengths[#lengths + 1] = val end
+				elseif sym == 17 then
+					local rep = readbits(3) + 3
+					for _ = 1, rep do lengths[#lengths + 1] = 0 end
+				elseif sym == 18 then
+					local rep = readbits(7) + 11
+					for _ = 1, rep do lengths[#lengths + 1] = 0 end
+				end
+			end
+			local lit, dist = {}, {}
+			for i = 1, HLIT do lit[i] = lengths[i] end
+			for i = 1, HDIST do dist[i] = lengths[HLIT + i] end
+			local lh, lb = Huffman(lit)
+			local dh, db = Huffman(dist)
+			return lh, lb, dh, db
+		end
+
+		local lengthBase = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 }
+		local lengthExtra = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 }
+		local distBase = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 }
+		local distExtra = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 }
+
+		local function emitByte(b)
+			outLen = outLen + 1
+			out[outLen] = b
+		end
+
+		local final = false
+		local loopCounter = 0
+		while not final do
+			final = readbits(1) == 1
+			local typ = readbits(2)
+
+			if typ == 0 then
+				bitbuf = 0
+				bitcount = 0
+				local len = readbits(16)
+				local _nlen = readbits(16)
+				for _ = 1, len do emitByte(readbits(8)) end
+			elseif typ == 1 or typ == 2 then
+				local lh, lb, dh, db
+				if typ == 1 then
+					lh, lb = fixedLit, fixedLitBits
+					dh, db = fixedDist, fixedDistBits
+				else
+					lh, lb, dh, db = dynamic()
+				end
+
+				while true do
+					loopCounter = loopCounter + 1
+					if loopCounter % 500 == 0 then checkYield() end
+
+					local sym = decode(lh, lb)
+					if sym < 256 then
+						emitByte(sym)
+					elseif sym == 256 then
+						break
+					elseif sym <= 285 then
+						local idx = sym - 257 + 1
+						local len = lengthBase[idx] + (lengthExtra[idx] > 0 and readbits(lengthExtra[idx]) or 0)
+						local dsym = decode(dh, db)
+						local distance = distBase[dsym + 1] + (distExtra[dsym + 1] > 0 and readbits(distExtra[dsym + 1]) or 0)
+
+						local start = outLen - distance + 1
+						for i = 1, len do emitByte(out[start + i - 1]) end
+					end
+				end
+			end
+		end
+
+		local chunk, parts = {}, {}
+		for i = 1, outLen do
+			chunk[#chunk + 1] = string.char(out[i])
+			if #chunk >= 8192 then
+				parts[#parts + 1] = table.concat(chunk)
+				chunk = {}
+			end
+		end
+		if #chunk > 0 then parts[#parts + 1] = table.concat(chunk) end
+		return table.concat(parts)
+	end
+
+	local function mkdirp(targetDir)
+		if not targetDir or targetDir == "" then return end
+		local current = ""
+		for part in targetDir:gmatch("[^/\\]+") do
+			current = current == "" and part or (current .. "/" .. part)
+			if not isfolder(current) then
+				pcall(makefolder, current)
+			end
+		end
+	end
+
+	local ZipExtract = {}
+	ZipExtract.__index = ZipExtract
+
+	local function Unzip(zipPath, outPath)
+		assert(type(zipPath) == "string", "ZIP path must be string")
+		assert(type(outPath) == "string", "Output path must be string")
+		assert(isfile(zipPath), "ZIP file not found: " .. zipPath)
+
+		local self = setmetatable({}, ZipExtract)
+		self.zipPath = zipPath
+		self.outPath = outPath
+		self.percent = 0
+		self.totalBytes = 0
+		self.isExtracting = false
+		self.isEncrypted = false
+		self.password = nil
+		self.error = nil
+
+		self:_preScan()
+		return self
+	end
+
+	function ZipExtract:_preScan()
+		local zip = readfile(self.zipPath)
+		local pos = 1
+
+		while pos <= #zip - 4 do
+			local sig = u32(zip, pos)
+			if sig == 0x04034B50 then
+				local flags = u16(zip, pos + 6)
+				if bit.band(flags, 1) ~= 0 then
+					self.isEncrypted = true
+				end
+
+				local compSize = u32(zip, pos + 18)
+				local nameLen = u16(zip, pos + 26)
+				local extraLen = u16(zip, pos + 28)
+
+				self.totalBytes = self.totalBytes + compSize
+				pos = pos + 30 + nameLen + extraLen + compSize
+			elseif sig == 0x02014B50 or sig == 0x06054B50 then
+				break
+			else
+				pos = pos + 1
+			end
+		end
+	end
+
+	function ZipExtract:GetExtractionPercent()
+		return math.floor(self.percent)
+	end
+
+	function ZipExtract:HasPassword()
+		return self.isEncrypted
+	end
+
+	function ZipExtract:EnterPassword(password)
+		self.password = tostring(password)
+		self:StartExtract()
+	end
+
+	function ZipExtract:StartExtract()
+		if self.isExtracting then return end
+		self.isExtracting = true
+		self.percent = 0
+		self.error = nil
+
+		task.spawn(function()
+			local success, err = pcall(function()
+				local zip = readfile(self.zipPath)
+				local pos = 1
+				local processedBytes = 0
+
+				while pos <= #zip - 4 do
+					checkYield()
+
+					local sig = u32(zip, pos)
+					if sig == 0x04034B50 then
+						local flags = u16(zip, pos + 6)
+						local method = u16(zip, pos + 8)
+						local compSize = u32(zip, pos + 18)
+						local nameLen = u16(zip, pos + 26)
+						local extraLen = u16(zip, pos + 28)
+
+						if bit.band(flags, 1) ~= 0 and not self.password then
+							error("File requires password")
+						end
+
+						local nameStart = pos + 30
+						local name = zip:sub(nameStart, nameStart + nameLen - 1)
+						local dataStart = nameStart + nameLen + extraLen
+						local dataEnd = dataStart + compSize - 1
+						local body = zip:sub(dataStart, dataEnd)
+
+						local safeName = name:gsub("^/+", ""):gsub("%.%.[/\\]", "")
+						local targetPath = self.outPath == "" and safeName or (self.outPath .. "/" .. safeName)
+						targetPath = targetPath:gsub("\\", "/"):gsub("//", "/")
+
+						if name:sub(-1) == "/" or name:sub(-1) == "\\" then
+							mkdirp(targetPath)
+						else
+							local parentFolder = targetPath:match("^(.*)/")
+							if parentFolder and parentFolder ~= "" then
+								mkdirp(parentFolder)
+							end
+
+							processedBytes = processedBytes + compSize
+							if self.totalBytes > 0 then
+								self.percent = (processedBytes / self.totalBytes) * 100
+							else
+								self.percent = 100
+							end
+
+							local result
+							if method == 0 then
+								result = body
+							elseif method == 8 then
+								result = Deflate(body)
+							else
+								result = nil
+							end
+
+							if result then
+								local s, e = pcall(writefile, targetPath, result)
+								if not s then warn("Failed to write: " .. targetPath .. " | Error: " .. tostring(e)) end
+							end
+						end
+
+						pos = dataEnd + 1
+					elseif sig == 0x02014B50 or sig == 0x06054B50 or sig == 0x06064B50 then
+						break
+					else
+						pos = pos + 1
+					end
+				end
+
+				self.percent = 100
+				self.isExtracting = false
+			end)
+
+			if not success then
+				self.error = tostring(err)
+				self.isExtracting = false
+				warn("ZipExtract Error: " .. tostring(err))
+			end
+		end)
+	end
+
+	if getgenv then getgenv().Unzip = Unzip end
+	_G.Unzip = Unzip
+	return Unzip
+end
+
+local function runDownloadAndExtract(downloadUrl)
+	local function getHttpRequest()
+		local env = getfenv()
+		if typeof(env.request) == "function" then return env.request end
+		if typeof(env.http_request) == "function" then return env.http_request end
+		if typeof(env.syn) == "table" and typeof(env.syn.request) == "function" then return env.syn.request end
+		if typeof(env.fluxus) == "table" and typeof(env.fluxus.request) == "function" then return env.fluxus.request end
+		return nil
+	end
+
+	local httpRequest = getHttpRequest()
+
+	local function ensureFolders()
+		if typeof(isfolder) ~= "function" or typeof(makefolder) ~= "function" then
+			return false, "Executor missing isfolder / makefolder"
+		end
+		if not isfolder(dir1) then
+			local ok, err = pcall(makefolder, dir1)
+			if not ok then return false, "makefolder error: " .. tostring(err) end
+		end
+		if not isfolder(dir2) then
+			local ok, err = pcall(makefolder, dir2)
+			if not ok then return false, "makefolder error: " .. tostring(err) end
+		end
+		return true, nil
+	end
+
+	local function getHeader(headers, key)
+		if type(headers) ~= "table" then return nil end
+		local lowerKey = key:lower()
+		for k, v in pairs(headers) do
+			if tostring(k):lower() == lowerKey then
+				return v
+			end
+		end
+		return nil
+	end
+
+	local function parseTotalSize(res)
+		if not res then return nil end
+		local cr = getHeader(res.Headers, "content-range")
+		if cr then
+			local total = tostring(cr):match("/(%d+)")
+			if total then
+				return tonumber(total)
+			end
+		end
+		local cl = getHeader(res.Headers, "content-length")
+		if cl then
+			local n = tonumber(cl)
+			if n and n > 0 then
+				return n
+			end
+		end
+		return nil
+	end
+
+	local function httpGet(targetUrl, extraHeaders)
+		if not httpRequest then
+			return false, nil, targetUrl, "Executor missing request()"
+		end
+
+		local currentUrl = targetUrl
+		for _ = 1, MAX_REDIRECTS do
+			local headers = {
+				["Accept-Encoding"] = "identity",
+			}
+			if type(extraHeaders) == "table" then
+				for k, v in pairs(extraHeaders) do
+					headers[k] = v
+				end
+			end
+
+			local ok, res = pcall(httpRequest, {
+				Url = currentUrl,
+				Method = "GET",
+				Headers = headers,
+			})
+
+			if not ok or type(res) ~= "table" then
+				return false, nil, currentUrl, tostring(res)
+			end
+
+			local code = tonumber(res.StatusCode) or 0
+			if code == 301 or code == 302 or code == 303 or code == 307 or code == 308 then
+				local loc = getHeader(res.Headers, "location")
+				if not loc or tostring(loc) == "" then
+					return false, res, currentUrl, "Redirect without Location header"
+				end
+				currentUrl = tostring(loc)
+			else
+				return true, res, currentUrl, nil
+			end
+		end
+
+		return false, nil, currentUrl, "Too many redirects"
+	end
+
+	local function diagnoseWrite(origErr, dataLen)
+		local function tryTest(p, content)
+			local ok = pcall(writefile, p, content)
+			if ok and typeof(delfile) == "function" then
+				pcall(delfile, p)
+			end
+			return ok
+		end
+
+		local rootTxt = tryTest("_ddlc_t.txt", "ok")
+		local rootBin = tryTest("_ddlc_t.txt", "A\0B")
+
+		local reason
+		if not rootTxt then
+			reason = "writefile bi chan/loi chung"
+		elseif not rootBin then
+			reason = "executor loi ghi binary (byte \\0)"
+		else
+			reason = "co the do file qua lon (" .. string.format("%.2f MB", dataLen / 1048576) .. ")"
+		end
+		return string.format("%s | err: %s", reason, tostring(origErr))
+	end
+
+	local function safeWriteFile(targetPath, data)
+		if typeof(writefile) ~= "function" then
+			return false, "Executor missing writefile()"
+		end
+		local ok, err = pcall(writefile, targetPath, data)
+		if not ok then
+			return false, diagnoseWrite(err, #data)
+		end
+		return true, nil
+	end
+
+	local guiParent = getGuiParent()
+	local oldGui = guiParent:FindFirstChild("DownloadGUI")
+	if oldGui then
+		oldGui:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "DownloadGUI"
+	gui.IgnoreGuiInset = true
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 300
+	gui.Parent = guiParent
+
+	local frame = Instance.new("Frame")
+	frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	frame.Position = UDim2.fromScale(0.5, 0.5)
+	frame.Size = UDim2.fromOffset(390, 134)
+	frame.BackgroundColor3 = Color3.fromRGB(255, 240, 246)
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+
+	local frameCorner = Instance.new("UICorner")
+	frameCorner.CornerRadius = UDim.new(0, 14)
+	frameCorner.Parent = frame
+
+	local frameStroke = Instance.new("UIStroke")
+	frameStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	frameStroke.Color = Color3.fromRGB(255, 142, 198)
+	frameStroke.Thickness = 3
+	frameStroke.Parent = frame
+
+	local innerBorder = Instance.new("Frame")
+	innerBorder.AnchorPoint = Vector2.new(0.5, 0.5)
+	innerBorder.Position = UDim2.fromScale(0.5, 0.5)
+	innerBorder.Size = UDim2.new(1, -10, 1, -10)
+	innerBorder.BackgroundTransparency = 1
+	innerBorder.BorderSizePixel = 0
+	innerBorder.Parent = frame
+
+	local innerCorner = Instance.new("UICorner")
+	innerCorner.CornerRadius = UDim.new(0, 10)
+	innerCorner.Parent = innerBorder
+
+	local innerStroke = Instance.new("UIStroke")
+	innerStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	innerStroke.Color = Color3.fromRGB(255, 200, 226)
+	innerStroke.Thickness = 1.5
+	innerStroke.Parent = innerBorder
+
+	local headerBg = Instance.new("Frame")
+	headerBg.Position = UDim2.fromOffset(10, 10)
+	headerBg.Size = UDim2.new(1, -20, 0, 32)
+	headerBg.BackgroundColor3 = Color3.fromRGB(255, 214, 232)
+	headerBg.BorderSizePixel = 0
+	headerBg.Parent = frame
+
+	local headerCorner = Instance.new("UICorner")
+	headerCorner.CornerRadius = UDim.new(0, 8)
+	headerCorner.Parent = headerBg
+
+	local title = Instance.new("TextLabel")
+	title.Position = UDim2.fromOffset(12, 0)
+	title.Size = UDim2.new(1, -74, 1, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 15
+	title.TextColor3 = Color3.fromRGB(115, 45, 78)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextTruncate = Enum.TextTruncate.AtEnd
+	title.Text = "Downloading > Doki Doki: Lite"
+	title.Parent = headerBg
+
+	local percentLbl = Instance.new("TextLabel")
+	percentLbl.AnchorPoint = Vector2.new(1, 0.5)
+	percentLbl.Position = UDim2.new(1, -12, 0.5, 0)
+	percentLbl.Size = UDim2.fromOffset(54, 24)
+	percentLbl.BackgroundTransparency = 1
+	percentLbl.Font = Enum.Font.GothamBold
+	percentLbl.TextSize = 15
+	percentLbl.TextColor3 = Color3.fromRGB(215, 75, 138)
+	percentLbl.TextXAlignment = Enum.TextXAlignment.Right
+	percentLbl.Text = "0%"
+	percentLbl.Parent = headerBg
+
+	local bar = Instance.new("Frame")
+	bar.Position = UDim2.fromOffset(22, 56)
+	bar.Size = UDim2.new(1, -44, 0, 18)
+	bar.BackgroundColor3 = Color3.fromRGB(255, 224, 237)
+	bar.BorderSizePixel = 0
+	bar.ClipsDescendants = true
+	bar.Parent = frame
+
+	local barCorner = Instance.new("UICorner")
+	barCorner.CornerRadius = UDim.new(1, 0)
+	barCorner.Parent = bar
+
+	local barStroke = Instance.new("UIStroke")
+	barStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	barStroke.Color = Color3.fromRGB(255, 165, 208)
+	barStroke.Thickness = 1.5
+	barStroke.Parent = bar
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale(0, 1)
+	fill.BackgroundColor3 = Color3.fromRGB(255, 118, 182)
+	fill.BorderSizePixel = 0
+	fill.Parent = bar
+
+	local fillCorner = Instance.new("UICorner")
+	fillCorner.CornerRadius = UDim.new(1, 0)
+	fillCorner.Parent = fill
+
+	local fillGrad = Instance.new("UIGradient")
+	fillGrad.Color = ColorSequence.new(
+		Color3.fromRGB(255, 108, 178),
+		Color3.fromRGB(255, 178, 218)
+	)
+	fillGrad.Parent = fill
+
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.Position = UDim2.fromOffset(22, 86)
+	statusLbl.Size = UDim2.new(1, -120, 0, 26)
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Font = Enum.Font.GothamMedium
+	statusLbl.TextSize = 13
+	statusLbl.TextColor3 = Color3.fromRGB(130, 68, 96)
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.Text = "Preparing..."
+	statusLbl.Parent = frame
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.AnchorPoint = Vector2.new(1, 1)
+	closeBtn.Position = UDim2.new(1, -20, 1, -18)
+	closeBtn.Size = UDim2.fromOffset(78, 28)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(255, 130, 190)
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 13
+	closeBtn.TextColor3 = Color3.new(1, 1, 1)
+	closeBtn.Text = "Close"
+	closeBtn.Visible = false
+	closeBtn.Parent = frame
+
+	local closeCorner = Instance.new("UICorner")
+	closeCorner.CornerRadius = UDim.new(0, 8)
+	closeCorner.Parent = closeBtn
+
+	closeBtn.Activated:Connect(function()
+		if gui.Parent then
+			gui:Destroy()
+		end
+	end)
+
+	local uiScale = Instance.new("UIScale")
+	uiScale.Scale = 0.88
+	uiScale.Parent = frame
+	TweenService:Create(uiScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+	local function setProgress(downloaded, totalSize, startTime)
+		local elapsed = math.max(os.clock() - startTime, 0.001)
+		local speedMB = (downloaded / elapsed) / 1048576
+
+		if totalSize and totalSize > 0 then
+			local ratio = math.clamp(downloaded / totalSize, 0, 1)
+			TweenService:Create(fill, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = UDim2.fromScale(ratio, 1),
+			}):Play()
+			percentLbl.Text = string.format("%.0f%%", ratio * 100)
+			statusLbl.Text = string.format("Downloading...  %.2f MB/s", speedMB)
+		else
+			percentLbl.Text = "..."
+			statusLbl.Text = string.format("Downloading...  %.2f MB", downloaded / 1048576)
+		end
+	end
+
+	local function showError(shortMsg, detailMsg)
+		title.Text = "Doki Doki: Lite"
+		statusLbl.Text = shortMsg
+		statusLbl.TextColor3 = Color3.fromRGB(195, 55, 78)
+		fillGrad.Enabled = false
+		fill.BackgroundColor3 = Color3.fromRGB(235, 90, 112)
+		frameStroke.Color = Color3.fromRGB(235, 105, 125)
+		closeBtn.BackgroundColor3 = Color3.fromRGB(230, 95, 118)
+		closeBtn.Visible = true
+		warn("[DownloadGUI]", shortMsg, detailMsg)
+	end
+
+	local function extractAndLaunch()
+		title.Text = "Extracting > Doki Doki: Lite"
+		percentLbl.Text = "0%"
+		fillGrad.Enabled = true
+		fill.Size = UDim2.fromScale(0, 1)
+		statusLbl.Text = "Cleaning old files..."
+		statusLbl.TextColor3 = Color3.fromRGB(130, 68, 96)
+
+		if typeof(isfolder) == "function" and typeof(delfolder) == "function" then
+			if isfolder(dir2) then
+				pcall(delfolder, dir2)
+			end
+			if isfolder(cacheDir) then
+				pcall(delfolder, cacheDir)
+			end
+		end
+
+		statusLbl.Text = "Preparing extraction..."
+		local Unzip = setupUnzip()
+		local okZip, zip = pcall(Unzip, path, "")
+		if not okZip or not zip then
+			showError("Extraction failed!", tostring(zip))
+			return
+		end
+
+		if zip:HasPassword() then
+			showError("Password required!", "Archive is encrypted")
+			return
+		end
+
+		zip:StartExtract()
+		while zip.isExtracting do
+			local p = math.clamp(zip:GetExtractionPercent(), 0, 100)
+			TweenService:Create(fill, TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = UDim2.fromScale(p / 100, 1),
+			}):Play()
+			percentLbl.Text = tostring(p) .. "%"
+			statusLbl.Text = "Extracting..."
+			task.wait(0.05)
+		end
+
+		if zip.error then
+			showError("Extraction failed!", zip.error)
+			return
+		end
+
+		if typeof(isfile) == "function" and typeof(delfile) == "function" and isfile(path) then
+			pcall(delfile, path)
+		end
+
+		TweenService:Create(fill, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = UDim2.fromScale(1, 1),
+		}):Play()
+		percentLbl.Text = "100%"
+		title.Text = "Doki Doki: Lite"
+		statusLbl.Text = "Launching..."
+		statusLbl.TextColor3 = Color3.fromRGB(115, 45, 78)
+		task.wait(0.35)
+
+		if gui.Parent then
+			gui:Destroy()
+		end
+
+		startStep3()
+	end
+
+	task.spawn(function()
+		if typeof(isfile) == "function" and typeof(delfile) == "function" then
+			if isfile(path) then
+				pcall(delfile, path)
+			end
+			if isfile(dir2 .. "/ddlclite.dat") then
+				pcall(delfile, dir2 .. "/ddlclite.dat")
+			end
+		end
+
+		local start = os.clock()
+		statusLbl.Text = "Connecting..."
+
+		if not downloadUrl or downloadUrl == "" then
+			showError("Failed to get link!", "Missing download URL from GitHub API")
+			return
+		end
+
+		local firstOk, firstRes, finalUrl, firstErr = httpGet(downloadUrl, {
+			["Range"] = string.format("bytes=0-%d", CHUNK_SIZE - 1),
+		})
+
+		if not firstOk or not firstRes then
+			showError("Connection failed!", firstErr)
+			return
+		end
+
+		local firstCode = tonumber(firstRes.StatusCode) or 0
+		local firstBody = if type(firstRes.Body) == "string" then firstRes.Body else ""
+
+		if firstCode == 200 and #firstBody > 0 then
+			statusLbl.Text = "Saving..."
+			local wOk, wErr = safeWriteFile(path, firstBody)
+			if not wOk then
+				showError("Failed to save!", wErr)
+				return
+			end
+			extractAndLaunch()
+			return
+		end
+
+		local totalSize = parseTotalSize(firstRes)
+		if firstCode == 206 and totalSize and totalSize > 0 and #firstBody > 0 then
+			local chunks = { [1] = firstBody }
+			local downloaded = #firstBody
+			local totalChunks = 1 + math.ceil(math.max(0, totalSize - downloaded) / CHUNK_SIZE)
+			local nextChunkIdx = 2
+			local finishedWorkers = 0
+			local activeWorkers = math.min(WORKERS, math.max(1, totalChunks - 1))
+			local failedErr = nil
+
+			setProgress(downloaded, totalSize, start)
+
+			if totalChunks > 1 then
+				for _ = 1, activeWorkers do
+					task.spawn(function()
+						while not failedErr do
+							local idx = nextChunkIdx
+							if idx > totalChunks then
+								break
+							end
+							nextChunkIdx += 1
+
+							local rangeStart = #firstBody + (idx - 2) * CHUNK_SIZE
+							local rangeEnd = math.min(rangeStart + CHUNK_SIZE - 1, totalSize - 1)
+
+							local chunkBody = nil
+							local lastErr = nil
+							for attempt = 1, MAX_RETRIES do
+								if failedErr then break end
+								local ok, res, _, err = httpGet(finalUrl, {
+									["Range"] = string.format("bytes=%d-%d", rangeStart, rangeEnd),
+								})
+								if ok and res and (res.StatusCode == 206 or res.StatusCode == 200) and type(res.Body) == "string" and #res.Body > 0 then
+									chunkBody = res.Body
+									break
+								end
+								lastErr = err or ("HTTP " .. tostring(res and res.StatusCode))
+								task.wait(0.25 * attempt)
+							end
+
+							if not chunkBody then
+								if not failedErr then
+									failedErr = "Chunk " .. tostring(idx) .. ": " .. tostring(lastErr)
+								end
+								break
+							end
+
+							chunks[idx] = chunkBody
+							downloaded += #chunkBody
+							setProgress(downloaded, totalSize, start)
+						end
+						finishedWorkers += 1
+					end)
+				end
+
+				while finishedWorkers < activeWorkers do
+					task.wait()
+				end
+			end
+
+			if failedErr then
+				showError("Download failed!", failedErr)
+				return
+			end
+
+			statusLbl.Text = "Saving..."
+			local wOk, wErr = safeWriteFile(path, table.concat(chunks))
+			if not wOk then
+				showError("Failed to save!", wErr)
+				return
+			end
+
+			extractAndLaunch()
+			return
+		end
+
+		statusLbl.Text = "Downloading..."
+		local ok, result, _, err = httpGet(finalUrl)
+		if not ok or not result or result.StatusCode ~= 200 or type(result.Body) ~= "string" then
+			showError("Download failed!", err or ("HTTP " .. tostring(result and result.StatusCode)))
+			return
+		end
+
+		statusLbl.Text = "Saving..."
+		local wOk, wErr = safeWriteFile(path, result.Body)
+		if not wOk then
+			showError("Failed to save!", wErr)
+			return
+		end
+
+		extractAndLaunch()
+	end)
+end
+
+local function getHttpReq()
+	local env = getfenv()
+	if typeof(env.request) == "function" then return env.request end
+	if typeof(env.http_request) == "function" then return env.http_request end
+	if typeof(env.syn) == "table" and typeof(env.syn.request) == "function" then return env.syn.request end
+	if typeof(env.fluxus) == "table" and typeof(env.fluxus.request) == "function" then return env.fluxus.request end
+	return nil
+end
+
+local function normalizeVersion(v)
+	if type(v) ~= "string" then return nil end
+	v = v:gsub("%s+", ""):lower()
+	v = v:gsub("^v", "")
+	return v ~= "" and v or nil
+end
+
+local function getLocalVersion()
+	if typeof(isfile) ~= "function" or not isfile(VERSION_FILE) then
+		return nil
+	end
+	local okRead, content = pcall(readfile, VERSION_FILE)
+	if not okRead or type(content) ~= "string" then
+		return nil
+	end
+	local okJson, data = pcall(HttpService.JSONDecode, HttpService, content)
+	if okJson and type(data) == "table" and data.version then
+		return normalizeVersion(data.version)
+	end
+	return nil
+end
+
+local function getLatestRelease()
+	local req = getHttpReq()
+	if not req then return nil, nil end
+	local ok, res = pcall(req, {
+		Url = API_URL,
+		Method = "GET",
+		Headers = {
+			["User-Agent"] = "DDLC-Lite-Client",
+			["Accept"] = "application/vnd.github+json",
+		},
+	})
+	if not ok or type(res) ~= "table" or tonumber(res.StatusCode) ~= 200 or type(res.Body) ~= "string" then
+		return nil, nil
+	end
+	local okJson, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+	if not okJson or type(data) ~= "table" then
+		return nil, nil
+	end
+	local downloadUrl = nil
+	if type(data.assets) == "table" then
+		for _, asset in ipairs(data.assets) do
+			if type(asset.name) == "string" and asset.name:lower():match("%.zip$") then
+				downloadUrl = asset.browser_download_url
+				break
+			end
+		end
+	end
+	return data.tag_name, downloadUrl
+end
+
+local function showUpdatePrompt(remoteTag, remoteUrl)
+	local guiParent = getGuiParent()
+	local old = guiParent:FindFirstChild("UpdatePromptGUI")
+	if old then
+		old:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "UpdatePromptGUI"
+	gui.IgnoreGuiInset = true
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 301
+	gui.Parent = guiParent
+
+	local frame = Instance.new("Frame")
+	frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	frame.Position = UDim2.fromScale(0.5, 0.5)
+	frame.Size = UDim2.fromOffset(390, 148)
+	frame.BackgroundColor3 = Color3.fromRGB(255, 240, 246)
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+
+	local frameCorner = Instance.new("UICorner")
+	frameCorner.CornerRadius = UDim.new(0, 14)
+	frameCorner.Parent = frame
+
+	local frameStroke = Instance.new("UIStroke")
+	frameStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	frameStroke.Color = Color3.fromRGB(255, 142, 198)
+	frameStroke.Thickness = 3
+	frameStroke.Parent = frame
+
+	local innerBorder = Instance.new("Frame")
+	innerBorder.AnchorPoint = Vector2.new(0.5, 0.5)
+	innerBorder.Position = UDim2.fromScale(0.5, 0.5)
+	innerBorder.Size = UDim2.new(1, -10, 1, -10)
+	innerBorder.BackgroundTransparency = 1
+	innerBorder.BorderSizePixel = 0
+	innerBorder.Parent = frame
+
+	local innerCorner = Instance.new("UICorner")
+	innerCorner.CornerRadius = UDim.new(0, 10)
+	innerCorner.Parent = innerBorder
+
+	local innerStroke = Instance.new("UIStroke")
+	innerStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	innerStroke.Color = Color3.fromRGB(255, 200, 226)
+	innerStroke.Thickness = 1.5
+	innerStroke.Parent = innerBorder
+
+	local headerBg = Instance.new("Frame")
+	headerBg.Position = UDim2.fromOffset(10, 10)
+	headerBg.Size = UDim2.new(1, -20, 0, 32)
+	headerBg.BackgroundColor3 = Color3.fromRGB(255, 214, 232)
+	headerBg.BorderSizePixel = 0
+	headerBg.Parent = frame
+
+	local headerCorner = Instance.new("UICorner")
+	headerCorner.CornerRadius = UDim.new(0, 8)
+	headerCorner.Parent = headerBg
+
+	local title = Instance.new("TextLabel")
+	title.Position = UDim2.fromOffset(12, 0)
+	title.Size = UDim2.new(1, -24, 1, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 15
+	title.TextColor3 = Color3.fromRGB(115, 45, 78)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Text = "Doki Doki: Lite - Update"
+	title.Parent = headerBg
+
+	local msg = Instance.new("TextLabel")
+	msg.Position = UDim2.fromOffset(20, 50)
+	msg.Size = UDim2.new(1, -40, 0, 44)
+	msg.BackgroundTransparency = 1
+	msg.Font = Enum.Font.GothamMedium
+	msg.TextSize = 14
+	msg.TextColor3 = Color3.fromRGB(115, 45, 78)
+	msg.TextWrapped = true
+	msg.Text = "New update release! Do you want to update " .. tostring(remoteTag) .. "?"
+	msg.Parent = frame
+
+	local laterBtn = Instance.new("TextButton")
+	laterBtn.AnchorPoint = Vector2.new(0, 1)
+	laterBtn.Position = UDim2.new(0, 22, 1, -18)
+	laterBtn.Size = UDim2.fromOffset(162, 32)
+	laterBtn.BackgroundColor3 = Color3.fromRGB(255, 214, 232)
+	laterBtn.BorderSizePixel = 0
+	laterBtn.Font = Enum.Font.GothamBold
+	laterBtn.TextSize = 13
+	laterBtn.TextColor3 = Color3.fromRGB(115, 45, 78)
+	laterBtn.Text = "Maybe Later"
+	laterBtn.Parent = frame
+
+	local laterCorner = Instance.new("UICorner")
+	laterCorner.CornerRadius = UDim.new(0, 8)
+	laterCorner.Parent = laterBtn
+
+	local updateBtn = Instance.new("TextButton")
+	updateBtn.AnchorPoint = Vector2.new(1, 1)
+	updateBtn.Position = UDim2.new(1, -22, 1, -18)
+	updateBtn.Size = UDim2.fromOffset(162, 32)
+	updateBtn.BackgroundColor3 = Color3.fromRGB(255, 118, 182)
+	updateBtn.BorderSizePixel = 0
+	updateBtn.Font = Enum.Font.GothamBold
+	updateBtn.TextSize = 13
+	updateBtn.TextColor3 = Color3.new(1, 1, 1)
+	updateBtn.Text = "Update"
+	updateBtn.Parent = frame
+
+	local updateCorner = Instance.new("UICorner")
+	updateCorner.CornerRadius = UDim.new(0, 8)
+	updateCorner.Parent = updateBtn
+
+	local uiScale = Instance.new("UIScale")
+	uiScale.Scale = 0.88
+	uiScale.Parent = frame
+	TweenService:Create(uiScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+	local decided = false
+	laterBtn.Activated:Connect(function()
+		if decided then return end
+		decided = true
+		if gui.Parent then
+			gui:Destroy()
+		end
+		startStep3()
+	end)
+
+	updateBtn.Activated:Connect(function()
+		if decided then return end
+		decided = true
+		if gui.Parent then
+			gui:Destroy()
+		end
+		runDownloadAndExtract(remoteUrl)
+	end)
+end
+
+if typeof(isfolder) == "function" and isfolder(dir1) then
+	local localVer = getLocalVersion()
+	local remoteTag, remoteUrl = getLatestRelease()
+	local remoteNorm = normalizeVersion(remoteTag)
+	if remoteNorm and remoteNorm ~= localVer and remoteUrl then
+		showUpdatePrompt(remoteTag, remoteUrl)
+	else
+		startStep3()
+	end
+else
+	local _, remoteUrl = getLatestRelease()
+	runDownloadAndExtract(remoteUrl)
+end
